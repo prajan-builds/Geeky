@@ -1,4 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import type { Session } from '@supabase/supabase-js';
+import { supabase } from './src/lib/supabase';
+import { loadCloudWorkspace, saveCloudWorkspace } from './src/lib/workspaceSync';
 import {
   LayoutDashboard,
   CheckSquare,
@@ -586,6 +589,16 @@ export default function App() {
   const [focusFullscreen, setFocusFullscreen] = useState(false);
   const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
   const [toast, setToast] = useState(null);
+  const [session, setSession] = useState<Session | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authMessage, setAuthMessage] = useState('');
+  const [syncStatus, setSyncStatus] = useState('checking');
+  const [syncError, setSyncError] = useState('');
+  const [cloudReady, setCloudReady] = useState(false);
 
   const isDark = workspace.settings.theme === 'dark';
   const t = useMemo(() => getThemeTokens(isDark), [isDark]);
@@ -600,6 +613,179 @@ export default function App() {
     const id = setTimeout(() => setToast(null), 3800);
     return () => clearTimeout(id);
   }, [toast]);
+
+
+  // Restore the signed-in user and listen for login/logout changes.
+  useEffect(() => {
+    if (!supabase) {
+      setAuthLoading(false);
+      setSyncStatus('not-configured');
+      return;
+    }
+    let active = true;
+    supabase.auth.getSession().then(({ data, error }) => {
+      if (!active) return;
+      if (error) setAuthMessage(error.message);
+      setSession(data.session);
+      setAuthLoading(false);
+    });
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession);
+      setAuthLoading(false);
+      setAuthMessage('');
+    });
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  // Load the signed-in user's cloud workspace. Merge records by ID so local
+  // work is not discarded on the first login; keep a local safety snapshot too.
+  useEffect(() => {
+    const userId = session?.user?.id;
+    if (!userId || !supabase) {
+      setCloudReady(false);
+      return;
+    }
+    let cancelled = false;
+    setCloudReady(false);
+    setSyncStatus('loading');
+    setSyncError('');
+    (async () => {
+      try {
+        const remote = await loadCloudWorkspace(userId);
+        if (cancelled) return;
+        const rawLocalSnapshot = workspace;
+        const signedInEmail = (session?.user?.email || '').toLowerCase();
+        const localOwnerEmail = (rawLocalSnapshot.sync?.userEmail || '').toLowerCase();
+        const localSnapshot = localOwnerEmail && signedInEmail && localOwnerEmail !== signedInEmail
+          ? createDefaultWorkspace()
+          : rawLocalSnapshot;
+        try {
+          localStorage.setItem(`geeky_pre_cloud_backup_${userId}`, JSON.stringify({
+            backedUpAt: new Date().toISOString(),
+            workspace: rawLocalSnapshot,
+          }));
+        } catch { /* local backup is best-effort */ }
+        if (remote?.workspace && typeof remote.workspace === 'object') {
+          const cloud = remote.workspace as Record<string, any>;
+          const merged: Record<string, any> = {
+            ...createDefaultWorkspace(),
+            ...cloud,
+            profile: { ...localSnapshot.profile, ...(cloud.profile || {}) },
+            settings: { ...localSnapshot.settings, ...(cloud.settings || {}) },
+            sync: { ...localSnapshot.sync, ...(cloud.sync || {}), userEmail: session?.user?.email || '' },
+          };
+          ['tasks', 'taskCompletions', 'habits', 'habitLogs', 'focusSessions', 'plannerEvents', 'goals', 'reminders'].forEach((key) => {
+            const localItems = Array.isArray((localSnapshot as any)[key]) ? (localSnapshot as any)[key] : [];
+            const cloudItems = Array.isArray(cloud[key]) ? cloud[key] : [];
+            const byId = new Map<string, any>();
+            [...localItems, ...cloudItems].forEach((item: any, index: number) => {
+              if (item && item.id) byId.set(String(item.id), item);
+              else byId.set(`${key}-${index}`, item);
+            });
+            merged[key] = Array.from(byId.values());
+          });
+          setWorkspace(merged as any);
+        } else {
+          await saveCloudWorkspace(userId, {
+            ...localSnapshot,
+            sync: { ...localSnapshot.sync, userEmail: session?.user?.email || '' },
+          });
+          setWorkspace({
+            ...localSnapshot,
+            sync: { ...localSnapshot.sync, userEmail: session?.user?.email || '' },
+          } as any);
+        }
+        if (!cancelled) {
+          setCloudReady(true);
+          setSyncStatus('synced');
+        }
+      } catch (error: any) {
+        if (!cancelled) {
+          setSyncStatus('error');
+          setSyncError(error?.message || 'Could not load cloud data.');
+        }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [session?.user?.id]);
+
+  // Automatically save workspace changes to Supabase after a short pause.
+  useEffect(() => {
+    const userId = session?.user?.id;
+    if (!userId || !cloudReady || !isOnline) return;
+    const timeout = window.setTimeout(async () => {
+      try {
+        await saveCloudWorkspace(userId, {
+          ...workspace,
+          sync: { ...workspace.sync, userEmail: session?.user?.email || '' },
+        });
+        setSyncStatus('synced');
+        setSyncError('');
+      } catch (error: any) {
+        setSyncStatus('error');
+        setSyncError(error?.message || 'Cloud save failed. Your data remains on this device.');
+      }
+    }, 1000);
+    return () => window.clearTimeout(timeout);
+  }, [workspace, session?.user?.id, cloudReady, isOnline]);
+
+  const handleAuthSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!supabase) {
+      setAuthMessage('Supabase is not configured. Check the Vercel environment variables.');
+      return;
+    }
+    setAuthBusy(true);
+    setAuthMessage('');
+    try {
+      if (authMode === 'signup') {
+        const { data, error } = await supabase.auth.signUp({
+          email: authEmail.trim(),
+          password: authPassword,
+          options: { emailRedirectTo: window.location.origin },
+        });
+        if (error) throw error;
+        if (!data.session) {
+          setAuthMessage('Account created. Check your email to confirm your address, then sign in.');
+        } else {
+          setAuthMessage('Account created successfully.');
+        }
+      } else {
+        const { error } = await supabase.auth.signInWithPassword({
+          email: authEmail.trim(),
+          password: authPassword,
+        });
+        if (error) throw error;
+      }
+    } catch (error: any) {
+      setAuthMessage(error?.message || 'Authentication failed. Please try again.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handlePasswordReset = async () => {
+    if (!supabase || !authEmail.trim()) {
+      setAuthMessage('Enter your email address first.');
+      return;
+    }
+    setAuthBusy(true);
+    setAuthMessage('');
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(authEmail.trim(), {
+        redirectTo: window.location.origin,
+      });
+      if (error) throw error;
+      setAuthMessage('Password reset link sent. Check your email.');
+    } catch (error: any) {
+      setAuthMessage(error?.message || 'Could not send password reset email.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
 
   // Network connectivity listener
   useEffect(() => {
@@ -1284,19 +1470,58 @@ export default function App() {
     }
   };
 
+
+  if (authLoading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#fff9e9] text-[#171717]">
+        <div className="border-2 border-black bg-white px-6 py-5 shadow-[6px_6px_0_#171717] font-bold">Loading Geeky…</div>
+      </div>
+    );
+  }
+
+  if (!session) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#fff9e9] px-4 py-10 text-[#171717]">
+        <div className="w-full max-w-md border-2 border-black bg-white p-7 shadow-[8px_8px_0_#171717]">
+          <div className="text-3xl font-black tracking-tight">GEEKY<span className="text-[#e5b800]">.</span></div>
+          <p className="mt-2 text-sm text-neutral-600">Your simple space to plan, focus and grow.</p>
+          <div className="mt-6 flex gap-2 border-b-2 border-black pb-3">
+            <button type="button" onClick={() => { setAuthMode('login'); setAuthMessage(''); }} className={`px-3 py-2 text-sm font-bold border-2 border-black ${authMode === 'login' ? 'bg-[#ffe66d] shadow-[3px_3px_0_#171717]' : 'bg-white'}`}>Log in</button>
+            <button type="button" onClick={() => { setAuthMode('signup'); setAuthMessage(''); }} className={`px-3 py-2 text-sm font-bold border-2 border-black ${authMode === 'signup' ? 'bg-[#ffe66d] shadow-[3px_3px_0_#171717]' : 'bg-white'}`}>Create account</button>
+          </div>
+          <form onSubmit={handleAuthSubmit} className="mt-5 space-y-4">
+            <label className="block text-sm font-bold">Email
+              <input type="email" required autoComplete="email" value={authEmail} onChange={(event) => setAuthEmail(event.target.value)} className="mt-1 w-full border-2 border-black bg-[#fffdf6] px-3 py-3 text-sm outline-none focus:ring-2 focus:ring-[#e5b800]" placeholder="you@example.com" />
+            </label>
+            <label className="block text-sm font-bold">Password
+              <input type="password" required minLength={6} autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'} value={authPassword} onChange={(event) => setAuthPassword(event.target.value)} className="mt-1 w-full border-2 border-black bg-[#fffdf6] px-3 py-3 text-sm outline-none focus:ring-2 focus:ring-[#e5b800]" placeholder="At least 6 characters" />
+            </label>
+            {authMessage && <p role="status" className="border-2 border-black bg-[#fff1b8] p-3 text-sm">{authMessage}</p>}
+            {!supabase && <p className="border-2 border-red-700 bg-red-50 p-3 text-sm text-red-800">Supabase environment variables are missing. Add them in Vercel before signing in.</p>}
+            <button type="submit" disabled={authBusy || !supabase} className="w-full border-2 border-black bg-[#ffe66d] px-4 py-3 font-black shadow-[4px_4px_0_#171717] disabled:opacity-50">
+              {authBusy ? 'Please wait…' : authMode === 'signup' ? 'CREATE ACCOUNT' : 'LOG IN'}
+            </button>
+          </form>
+          {authMode === 'login' && <button type="button" disabled={authBusy} onClick={handlePasswordReset} className="mt-4 text-sm font-bold underline underline-offset-4 disabled:opacity-50">Forgot password?</button>}
+          <p className="mt-5 text-xs text-neutral-500">Your workspace is private to your account. Sign in to sync your data across devices.</p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className={`min-h-screen flex flex-col md:flex-row transition-colors duration-200 ${t.appBg}`}>
       {/* DESKTOP SIDEBAR */}
       <aside className={`hidden md:flex md:flex-col md:w-60 md:shrink-0 border-r ${t.surface} sticky top-0 h-screen`}>
         <div className={`px-5 py-4 border-b ${t.divider} flex items-center gap-3`}>
-          <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold text-xs shadow-sm">
-            PH
+          <div className="w-9 h-9 border-2 border-black bg-[#ffe66d] text-black flex items-center justify-center font-black text-sm shadow-[3px_3px_0_#171717]">
+            G
           </div>
           <div className="min-w-0">
-            <p className={`text-sm font-bold tracking-tight truncate ${t.headingText}`}>Productivity Hub</p>
+            <p className={`text-lg font-black tracking-tight truncate ${t.headingText}`}>GEEKY.</p>
             <p className={`text-[11px] flex items-center gap-1 ${t.mutedText}`}>
               {isOnline ? <Cloud className="w-3 h-3 text-emerald-500" /> : <CloudOff className="w-3 h-3 text-amber-500" />}
-              {isOnline ? 'Local + Sync Ready' : 'Offline Mode'}
+              {!isOnline ? 'Offline · saved locally' : syncStatus === 'synced' ? 'Cloud synced' : syncStatus === 'loading' ? 'Syncing…' : syncStatus === 'error' ? 'Sync issue' : 'Cloud ready'}
             </p>
           </div>
         </div>
@@ -1357,6 +1582,13 @@ export default function App() {
                 {workspace.sync.userEmail || 'Local Workspace'}
               </p>
             </div>
+          </button>
+          <button
+            type="button"
+            onClick={async () => { await supabase?.auth.signOut(); }}
+            className="mt-2 w-full border-2 border-black bg-white px-3 py-2 text-xs font-bold text-left hover:bg-[#ffe66d]"
+          >
+            Sign out
           </button>
         </div>
       </aside>
