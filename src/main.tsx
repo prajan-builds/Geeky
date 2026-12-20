@@ -1,6 +1,6 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import App from '../personal_productivity_hub_complete';
+import App from '../geeky_latest';
 import './styles.css';
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
