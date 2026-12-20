@@ -693,10 +693,10 @@ export default function App() {
             ...localSnapshot,
             sync: { ...localSnapshot.sync, userEmail: session?.user?.email || '' },
           });
-          setWorkspace((current) => ({
-            ...current,
-            sync: { ...current.sync, userEmail: session?.user?.email || '' },
-          }));
+          setWorkspace({
+            ...localSnapshot,
+            sync: { ...localSnapshot.sync, userEmail: session?.user?.email || '' },
+          } as any);
         }
         if (!cancelled) {
           setCloudReady(true);
