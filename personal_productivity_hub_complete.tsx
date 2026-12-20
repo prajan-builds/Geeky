@@ -656,14 +656,19 @@ export default function App() {
       try {
         const remote = await loadCloudWorkspace(userId);
         if (cancelled) return;
-        const localSnapshot = workspace;
+        const rawLocalSnapshot = workspace;
+        const signedInEmail = (session?.user?.email || '').toLowerCase();
+        const localOwnerEmail = (rawLocalSnapshot.sync?.userEmail || '').toLowerCase();
+        const localSnapshot = localOwnerEmail && signedInEmail && localOwnerEmail !== signedInEmail
+          ? createDefaultWorkspace()
+          : rawLocalSnapshot;
+        try {
+          localStorage.setItem(`geeky_pre_cloud_backup_${userId}`, JSON.stringify({
+            backedUpAt: new Date().toISOString(),
+            workspace: rawLocalSnapshot,
+          }));
+        } catch { /* local backup is best-effort */ }
         if (remote?.workspace && typeof remote.workspace === 'object') {
-          try {
-            localStorage.setItem(`geeky_pre_cloud_backup_${userId}`, JSON.stringify({
-              backedUpAt: new Date().toISOString(),
-              workspace: localSnapshot,
-            }));
-          } catch { /* local backup is best-effort */ }
           const cloud = remote.workspace as Record<string, any>;
           const merged: Record<string, any> = {
             ...createDefaultWorkspace(),
