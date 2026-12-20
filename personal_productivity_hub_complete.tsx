@@ -1509,14 +1509,14 @@ export default function App() {
       {/* DESKTOP SIDEBAR */}
       <aside className={`hidden md:flex md:flex-col md:w-60 md:shrink-0 border-r ${t.surface} sticky top-0 h-screen`}>
         <div className={`px-5 py-4 border-b ${t.divider} flex items-center gap-3`}>
-          <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold text-xs shadow-sm">
-            PH
+          <div className="w-9 h-9 border-2 border-black bg-[#ffe66d] text-black flex items-center justify-center font-black text-sm shadow-[3px_3px_0_#171717]">
+            G
           </div>
           <div className="min-w-0">
-            <p className={`text-sm font-bold tracking-tight truncate ${t.headingText}`}>Productivity Hub</p>
+            <p className={`text-lg font-black tracking-tight truncate ${t.headingText}`}>GEEKY.</p>
             <p className={`text-[11px] flex items-center gap-1 ${t.mutedText}`}>
               {isOnline ? <Cloud className="w-3 h-3 text-emerald-500" /> : <CloudOff className="w-3 h-3 text-amber-500" />}
-              {isOnline ? 'Local + Sync Ready' : 'Offline Mode'}
+              {!isOnline ? 'Offline · saved locally' : syncStatus === 'synced' ? 'Cloud synced' : syncStatus === 'loading' ? 'Syncing…' : syncStatus === 'error' ? 'Sync issue' : 'Cloud ready'}
             </p>
           </div>
         </div>
@@ -1577,6 +1577,13 @@ export default function App() {
                 {workspace.sync.userEmail || 'Local Workspace'}
               </p>
             </div>
+          </button>
+          <button
+            type="button"
+            onClick={async () => { await supabase?.auth.signOut(); }}
+            className="mt-2 w-full border-2 border-black bg-white px-3 py-2 text-xs font-bold text-left hover:bg-[#ffe66d]"
+          >
+            Sign out
           </button>
         </div>
       </aside>
