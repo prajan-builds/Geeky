@@ -50,3 +50,21 @@ The existing app stores workspace data in the current browser profile. Export a 
 - `src/styles.css` — Tailwind base styles.
 - `supabase/migrations/` — database schema migrations.
 - `AUDIT.md` — findings and next development steps.
+
+
+## Supabase configuration (foundation)
+
+The Supabase client and workspace data helpers are included, but the application UI is not yet wired to authentication or automatic sync.
+
+1. Copy `.env.example` to `.env.local` in the project root.
+2. Set the values:
+   ```env
+   VITE_SUPABASE_URL=https://ieygdqowyhtsxrahbwxw.supabase.co
+   VITE_SUPABASE_ANON_KEY=YOUR_SUPABASE_PUBLISHABLE_KEY
+   ```
+3. In Supabase, open **SQL Editor**, paste and run `supabase/migrations/0001_workspace_storage.sql`.
+4. Restart the Vite dev server after changing environment variables.
+
+The publishable key is intended for browser use. Never put a secret/service-role key or database password in a `VITE_*` variable or commit it to Git.
+
+Current scope: client initialization and user-scoped workspace read/write helpers are present. Sign-up/sign-in screens, session handling in the app, automatic conflict-safe sync, and Android packaging remain future implementation steps.
