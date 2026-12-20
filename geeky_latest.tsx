@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { supabase } from './src/lib/supabase';
+import { loadCloudWorkspace, saveCloudWorkspace } from './src/lib/workspaceSync';
 import {
   LayoutDashboard,
   CheckSquare,
@@ -32,8 +34,6 @@ import {
   Award,
   TrendingUp,
 } from 'lucide-react';
-import { supabase } from './src/lib/supabase';
-import { loadCloudWorkspace, saveCloudWorkspace } from './src/lib/workspaceSync';
 
 // ============================================================================
 // Constants, Storage Keys & Motivational Quote Deck
@@ -409,20 +409,12 @@ function loadWorkspace() {
 }
 
 function loadAuthSession() {
-  // Supabase JS restores the persisted session securely from its own storage.
-  return null;
-}
-
-function normalizeWorkspace(parsed) {
-  const defaults = getDefaultWorkspace();
-  return {
-    profile: { ...defaults.profile, ...(parsed?.profile || {}) },
-    settings: { ...defaults.settings, ...(parsed?.settings || {}) },
-    tasks: Array.isArray(parsed?.tasks) ? parsed.tasks : defaults.tasks,
-    habits: Array.isArray(parsed?.habits) ? parsed.habits : defaults.habits,
-    focusSessions: Array.isArray(parsed?.focusSessions) ? parsed.focusSessions : [],
-    plannerEvents: Array.isArray(parsed?.plannerEvents) ? parsed.plannerEvents : [],
-  };
+  try {
+    const raw = localStorage.getItem(AUTH_SESSION_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
 }
 
 // ============================================================================
@@ -2293,7 +2285,7 @@ export default function App() {
   const todayKey = getDateKeyOffset(0);
   const isDark = workspace.settings.theme === 'dark';
 
-  // Restore the Supabase session when the app opens.
+  // Restore the authenticated Supabase session when the app opens.
   useEffect(() => {
     if (!supabase) return undefined;
     let active = true;
@@ -2318,16 +2310,7 @@ export default function App() {
     };
   }, []);
 
-  // Keep a local copy for offline use and quick startup.
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(workspace));
-    } catch {
-      // Ignore quota errors
-    }
-  }, [workspace]);
-
-  // Load the signed-in user's cloud workspace before enabling cloud writes.
+  // Load this account's cloud workspace before enabling cloud writes.
   useEffect(() => {
     const userId = authSession?.userId;
     if (!userId || !supabase) {
@@ -2335,11 +2318,9 @@ export default function App() {
       setSyncStatus('local');
       return undefined;
     }
-
     let active = true;
     setCloudReady(false);
     setSyncStatus('syncing');
-
     (async () => {
       try {
         const remote = await loadCloudWorkspace(userId);
@@ -2359,20 +2340,14 @@ export default function App() {
         setCloudReady(false);
       }
     })();
-
-    return () => {
-      active = false;
-    };
-    // Load once for each authenticated account. The local workspace is used
-    // only when that account has not created a cloud workspace yet.
+    return () => { active = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authSession?.userId]);
 
-  // Debounce workspace writes so rapid edits produce one cloud update.
+  // Debounce cloud saves while retaining local storage for offline startup.
   useEffect(() => {
     const userId = authSession?.userId;
     if (!userId || !cloudReady) return undefined;
-
     setSyncStatus('syncing');
     const timer = window.setTimeout(async () => {
       try {
@@ -2383,9 +2358,18 @@ export default function App() {
         setSyncStatus('offline');
       }
     }, 700);
-
     return () => window.clearTimeout(timer);
   }, [workspace, authSession?.userId, cloudReady]);
+
+
+  // Persist workspace & quote deck
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(workspace));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [workspace]);
 
   useEffect(() => {
     try {
@@ -2852,11 +2836,10 @@ export default function App() {
             }
             authSession={authSession}
             onOpenAuth={() => setShowAuthModal(true)}
-            onSignOut={async () => {
-              if (supabase) await supabase.auth.signOut();
+            onSignOut={() => {
               setAuthSession(null);
-              setCloudReady(false);
               setSyncStatus('local');
+              localStorage.removeItem(AUTH_SESSION_KEY);
             }}
           />
         )}
@@ -2890,7 +2873,12 @@ export default function App() {
           onClose={() => setShowAuthModal(false)}
           onAuthSuccess={(session) => {
             setAuthSession(session);
-            setSyncStatus('syncing');
+            setSyncStatus(session.accessToken === 'local-preview' ? 'local' : 'synced');
+            try {
+              localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(session));
+            } catch {
+              // Ignore storage errors
+            }
           }}
         />
       )}
