@@ -32,6 +32,8 @@ import {
   Award,
   TrendingUp,
 } from 'lucide-react';
+import { supabase } from './src/lib/supabase';
+import { loadCloudWorkspace, saveCloudWorkspace } from './src/lib/workspaceSync';
 
 // ============================================================================
 // Constants, Storage Keys & Motivational Quote Deck
@@ -407,12 +409,20 @@ function loadWorkspace() {
 }
 
 function loadAuthSession() {
-  try {
-    const raw = localStorage.getItem(AUTH_SESSION_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
+  // Supabase JS restores the persisted session securely from its own storage.
+  return null;
+}
+
+function normalizeWorkspace(parsed) {
+  const defaults = getDefaultWorkspace();
+  return {
+    profile: { ...defaults.profile, ...(parsed?.profile || {}) },
+    settings: { ...defaults.settings, ...(parsed?.settings || {}) },
+    tasks: Array.isArray(parsed?.tasks) ? parsed.tasks : defaults.tasks,
+    habits: Array.isArray(parsed?.habits) ? parsed.habits : defaults.habits,
+    focusSessions: Array.isArray(parsed?.focusSessions) ? parsed.focusSessions : [],
+    plannerEvents: Array.isArray(parsed?.plannerEvents) ? parsed.plannerEvents : [],
+  };
 }
 
 // ============================================================================
@@ -2155,41 +2165,46 @@ function AuthModal({ ui, onClose, onAuthSuccess }) {
     setMessage('');
 
     try {
-      if (supabaseUrl && supabaseKey) {
-        const endpoint =
-          mode === 'signup'
-            ? `${supabaseUrl}/auth/v1/signup`
-            : mode === 'reset'
-            ? `${supabaseUrl}/auth/v1/recover`
-            : `${supabaseUrl}/auth/v1/token?grant_type=password`;
+      if (!supabase) {
+        setMessage('Cloud sync is not configured. Please check the Vercel Supabase environment variables.');
+        return;
+      }
 
-        const res = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            apikey: supabaseKey,
-          },
-          body: JSON.stringify(mode === 'reset' ? { email } : { email, password }),
+      if (mode === 'reset') {
+        const { error } = await supabase.auth.resetPasswordForEmail(email.trim());
+        if (error) setMessage(error.message);
+        else setMessage('Password reset email sent.');
+        return;
+      }
+
+      if (mode === 'signup') {
+        const { data, error } = await supabase.auth.signUp({
+          email: email.trim(),
+          password,
         });
-        const data = await res.json();
-        if (!res.ok) {
-          setMessage(data.error_description || data.msg || 'Authentication failed.');
-        } else if (mode === 'reset') {
-          setMessage('Password reset email sent.');
-        } else {
-          onAuthSuccess({ email, accessToken: data.access_token || 'session' });
+        if (error) {
+          setMessage(error.message);
+        } else if (data.session && data.user) {
+          onAuthSuccess({ email: data.user.email || email.trim(), userId: data.user.id });
           onClose();
+        } else {
+          setMessage('Account created. Check your email to confirm your account, then sign in.');
+          setMode('login');
         }
       } else {
-        if (mode === 'reset') {
-          setMessage('Configure VITE_SUPABASE_URL to send password reset emails.');
-        } else {
-          onAuthSuccess({ email, accessToken: 'local-preview' });
+        const { data, error } = await supabase.auth.signInWithPassword({
+          email: email.trim(),
+          password,
+        });
+        if (error) {
+          setMessage(error.message);
+        } else if (data.user) {
+          onAuthSuccess({ email: data.user.email || email.trim(), userId: data.user.id });
           onClose();
         }
       }
     } catch {
-      setMessage('Network error while contacting authentication service.');
+      setMessage('Network error while contacting Supabase.');
     } finally {
       setLoading(false);
     }
@@ -2267,7 +2282,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard');
   const [authSession, setAuthSession] = useState(loadAuthSession);
   const [showAuthModal, setShowAuthModal] = useState(false);
-  const [syncStatus, setSyncStatus] = useState('local'); // local | synced | offline
+  const [syncStatus, setSyncStatus] = useState('local'); // local | syncing | synced | offline
+  const [cloudReady, setCloudReady] = useState(false);
   const [quoteDeck, setQuoteDeck] = useState(loadQuoteDeck);
   const [aiQuote, setAiQuote] = useState(null);
   const [quoteLoading, setQuoteLoading] = useState(false);
@@ -2277,7 +2293,32 @@ export default function App() {
   const todayKey = getDateKeyOffset(0);
   const isDark = workspace.settings.theme === 'dark';
 
-  // Persist workspace & quote deck
+  // Restore the Supabase session when the app opens.
+  useEffect(() => {
+    if (!supabase) return undefined;
+    let active = true;
+    supabase.auth.getSession().then(({ data, error }) => {
+      if (!active || error || !data.session?.user) return;
+      setAuthSession({
+        email: data.session.user.email || '',
+        userId: data.session.user.id,
+      });
+    });
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!active) return;
+      setAuthSession(
+        session?.user
+          ? { email: session.user.email || '', userId: session.user.id }
+          : null
+      );
+    });
+    return () => {
+      active = false;
+      listener.subscription.unsubscribe();
+    };
+  }, []);
+
+  // Keep a local copy for offline use and quick startup.
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(workspace));
@@ -2285,6 +2326,66 @@ export default function App() {
       // Ignore quota errors
     }
   }, [workspace]);
+
+  // Load the signed-in user's cloud workspace before enabling cloud writes.
+  useEffect(() => {
+    const userId = authSession?.userId;
+    if (!userId || !supabase) {
+      setCloudReady(false);
+      setSyncStatus('local');
+      return undefined;
+    }
+
+    let active = true;
+    setCloudReady(false);
+    setSyncStatus('syncing');
+
+    (async () => {
+      try {
+        const remote = await loadCloudWorkspace(userId);
+        if (!active) return;
+        if (remote?.workspace && typeof remote.workspace === 'object') {
+          setWorkspace(normalizeWorkspace(remote.workspace));
+        } else {
+          await saveCloudWorkspace(userId, workspace);
+          if (!active) return;
+        }
+        setSyncStatus('synced');
+        setCloudReady(true);
+      } catch (error) {
+        if (!active) return;
+        console.error('Could not load Geeky cloud workspace:', error);
+        setSyncStatus('offline');
+        setCloudReady(false);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+    // Load once for each authenticated account. The local workspace is used
+    // only when that account has not created a cloud workspace yet.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authSession?.userId]);
+
+  // Debounce workspace writes so rapid edits produce one cloud update.
+  useEffect(() => {
+    const userId = authSession?.userId;
+    if (!userId || !cloudReady) return undefined;
+
+    setSyncStatus('syncing');
+    const timer = window.setTimeout(async () => {
+      try {
+        await saveCloudWorkspace(userId, workspace);
+        setSyncStatus('synced');
+      } catch (error) {
+        console.error('Could not save Geeky cloud workspace:', error);
+        setSyncStatus('offline');
+      }
+    }, 700);
+
+    return () => window.clearTimeout(timer);
+  }, [workspace, authSession?.userId, cloudReady]);
 
   useEffect(() => {
     try {
@@ -2751,10 +2852,11 @@ export default function App() {
             }
             authSession={authSession}
             onOpenAuth={() => setShowAuthModal(true)}
-            onSignOut={() => {
+            onSignOut={async () => {
+              if (supabase) await supabase.auth.signOut();
               setAuthSession(null);
+              setCloudReady(false);
               setSyncStatus('local');
-              localStorage.removeItem(AUTH_SESSION_KEY);
             }}
           />
         )}
@@ -2788,12 +2890,7 @@ export default function App() {
           onClose={() => setShowAuthModal(false)}
           onAuthSuccess={(session) => {
             setAuthSession(session);
-            setSyncStatus(session.accessToken === 'local-preview' ? 'local' : 'synced');
-            try {
-              localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(session));
-            } catch {
-              // Ignore storage errors
-            }
+            setSyncStatus('syncing');
           }}
         />
       )}
