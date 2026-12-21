@@ -387,6 +387,23 @@ function getDefaultWorkspace() {
   };
 }
 
+/**
+ * Normalize cloud workspace data using the same defaults as local storage.
+ * This keeps older or partial cloud records compatible with the current app.
+ */
+function normalizeWorkspace(value) {
+  const defaults = getDefaultWorkspace();
+  const parsed = value && typeof value === 'object' ? value : {};
+  return {
+    profile: { ...defaults.profile, ...(parsed.profile || {}) },
+    settings: { ...defaults.settings, ...(parsed.settings || {}) },
+    tasks: Array.isArray(parsed.tasks) ? parsed.tasks : defaults.tasks,
+    habits: Array.isArray(parsed.habits) ? parsed.habits : defaults.habits,
+    focusSessions: Array.isArray(parsed.focusSessions) ? parsed.focusSessions : [],
+    plannerEvents: Array.isArray(parsed.plannerEvents) ? parsed.plannerEvents : [],
+  };
+}
+
 function loadWorkspace() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
