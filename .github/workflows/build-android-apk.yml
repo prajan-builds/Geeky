@@ -6,6 +6,7 @@ on:
     branches:
       - main
       - feature/android-apk-capacitor
+      - feature/geeky-logo
 
 jobs:
   build-android:
@@ -36,6 +37,9 @@ jobs:
 
       - name: Generate Android project
         run: npx cap add android
+
+      - name: Generate Android app icons
+        run: npx --yes @capacitor/assets@latest generate --android --iconBackgroundColor '#ffffff'
 
       - name: Sync web assets into Android app
         run: npx cap sync android
